@@ -38,10 +38,70 @@ def progress(message):
 
 def api(path, token, method='GET'):
     request = urllib.request.Request('http://127.0.0.1:8096' + path,
-                                     headers={'X-Emby-Token': token}, method=method)
+                                     headers={'Authorization': 'MediaBrowser Token="' + token + '"'}, method=method)
     with urllib.request.urlopen(request, timeout=30) as response:
         data = response.read()
         return json.loads(data) if data else None
+
+
+def administrator_token():
+    with sqlite3.connect('file:/var/lib/jellyfin/data/jellyfin.db?mode=ro', uri=True) as db:
+        tokens = [row[0] for row in db.execute('SELECT AccessToken FROM Devices ORDER BY DateLastActivity DESC')]
+    token = None
+    for candidate in tokens:
+        try:
+            if api('/Users/Me', candidate).get('Policy', {}).get('IsAdministrator'):
+                token = candidate
+                break
+        except Exception:
+            pass
+    assert token, 'No usable administrator session for library verification'
+    return token
+
+
+def verify_upgrade(token):
+    # A timeout reports failure without killing an in-progress database migration.
+    for attempt in range(240):
+        try:
+            info = api('/System/Info/Public', token)
+            if info.get('Version') == '12.4.0':
+                api('/Users/Me', token)
+                break
+        except Exception:
+            pass
+        time.sleep(5)
+    else:
+        raise RuntimeError('Startup still incomplete; inspect migration log, do not interrupt it')
+    assert all(run(['dpkg-query', '-W', '-f=${Version}', p], capture=True) == TARGET for p in PACKAGES[:3])
+    assert run(['dpkg-query', '-W', '-f=${Version}', 'jellyfin-ffmpeg8'], capture=True) == FFMPEG
+    active_since = run(['systemctl', 'show', 'jellyfin', '-p', 'ActiveEnterTimestamp', '--value'], capture=True).strip()
+    server_started = float(run(['date', '-d', active_since, '+%s'], capture=True))
+    initial = next(t for t in api('/ScheduledTasks', token) if t.get('Key') == 'RefreshLibrary')
+    last = initial.get('LastExecutionResult') or {}
+    last_start = datetime.datetime.fromisoformat(last.get('StartTimeUtc', '1970-01-01T00:00:00Z').replace('Z', '+00:00')).timestamp()
+    if initial['State'] == 'Running':
+        progress('Jellyfin 12.4 is responding; waiting for the running library scan')
+    elif last.get('Status') == 'Completed' and last_start >= server_started:
+        progress('Jellyfin 12.4 is responding; a post-startup library scan already completed')
+    else:
+        progress('Jellyfin 12.4 is responding; requesting required full library scan')
+        api('/Library/Refresh', token, method='POST')
+        time.sleep(10)
+    for attempt in range(720):
+        scans = [t for t in api('/ScheduledTasks', token) if t.get('Key') == 'RefreshLibrary']
+        assert len(scans) == 1, 'Could not identify library scan task'
+        if scans[0]['State'] == 'Idle':
+            result = scans[0].get('LastExecutionResult', {})
+            started = datetime.datetime.fromisoformat(result.get('StartTimeUtc', '1970-01-01T00:00:00Z').replace('Z', '+00:00'))
+            if started.timestamp() >= server_started:
+                assert result.get('Status') == 'Completed', 'Library scan did not complete successfully'
+                break
+        time.sleep(5)
+    else:
+        raise RuntimeError('Library scan still running; leave Jellyfin running and inspect progress')
+    run(['systemctl', 'is-active', '--quiet', 'jellyfin', 'docker', 'smbd', 'nmbd'])
+    assert not run(['dpkg', '--audit'], capture=True).strip()
+    progress('UPGRADE COMPLETE: library scan completed; playback/QSV verification remains')
 
 
 def main():
@@ -49,6 +109,17 @@ def main():
     assert os.geteuid() == 0, 'Run with sudo'
     assert os.uname().nodename == 'foundation', 'Wrong host'
     os.umask(0o077)
+    # A restarted maintenance unit can finish verification without reinstalling
+    # packages, stopping the server, or replacing the original recovery archive.
+    if run(['dpkg-query', '-W', '-f=${Version}', 'jellyfin-server'], capture=True) == TARGET:
+        backups = [p for p in Path('/var/backups').glob('zima-jellyfin-*')
+                   if (p / 'state.tar').is_file() and (p / 'state.sha256').is_file()]
+        assert backups, 'No original upgrade backup found'
+        BACKUP = max(backups, key=lambda p: (p / 'state.tar').stat().st_mtime)
+        LOG = (BACKUP / 'verification.log').open('a')
+        progress('Packages already upgraded; resuming verification with backup ' + str(BACKUP))
+        verify_upgrade(administrator_token())
+        return
     BACKUP = Path(tempfile.mkdtemp(prefix='zima-jellyfin-', dir='/var/backups'))
     LOG = (BACKUP / 'upgrade.log').open('w')
     progress('Backup directory: ' + str(BACKUP))
@@ -76,18 +147,7 @@ def main():
     for package, version in versions.items():
         run(['apt-get', 'download', package + '=' + version], cwd=rollback)
     run(['apt-get', '-y', '--download-only', 'install', *targets])
-    # Use an existing administrator session without writing its token to disk.
-    with sqlite3.connect('file:/var/lib/jellyfin/data/jellyfin.db?mode=ro', uri=True) as db:
-        tokens = [row[0] for row in db.execute('SELECT AccessToken FROM Devices ORDER BY DateLastActivity DESC')]
-    token = None
-    for candidate in tokens:
-        try:
-            if api('/Users/Me', candidate).get('Policy', {}).get('IsAdministrator'):
-                token = candidate
-                break
-        except Exception:
-            pass
-    assert token, 'No usable administrator session for library verification'
+    token = administrator_token()
     assert not any(t.get('State') == 'Running' for t in api('/ScheduledTasks', token)), 'Wait for scheduled tasks to finish'
     progress('Packages downloaded; stopping Jellyfin for full backup')
     run(['systemctl', 'stop', 'jellyfin'])
@@ -109,38 +169,7 @@ def main():
     run(['apt-get', '-y', '-o', 'Dpkg::Options::=--force-confold', 'install', *targets])
     run(['systemctl', 'start', 'jellyfin'])
     stopped = False
-    # A timeout reports failure without killing an in-progress database migration.
-    for attempt in range(240):
-        try:
-            info = api('/System/Info/Public', token)
-            if info.get('Version') == '12.4.0':
-                api('/Users/Me', token)
-                break
-        except Exception:
-            pass
-        time.sleep(5)
-    else:
-        raise RuntimeError('Startup still incomplete; inspect migration log, do not interrupt it')
-    assert all(run(['dpkg-query', '-W', '-f=${Version}', p], capture=True) == TARGET for p in PACKAGES[:3])
-    progress('Jellyfin 12.4 is responding; requesting required full library scan')
-    scan_requested = datetime.datetime.now(datetime.timezone.utc)
-    api('/Library/Refresh', token, method='POST')
-    time.sleep(10)
-    for attempt in range(720):
-        scans = [t for t in api('/ScheduledTasks', token) if t.get('Key') == 'RefreshLibrary']
-        assert len(scans) == 1, 'Could not identify library scan task'
-        if scans[0]['State'] == 'Idle':
-            result = scans[0].get('LastExecutionResult', {})
-            started = datetime.datetime.fromisoformat(result.get('StartTimeUtc', '1970-01-01T00:00:00Z').replace('Z', '+00:00'))
-            if started >= scan_requested:
-                assert result.get('Status') == 'Completed', 'Library scan did not complete successfully'
-                break
-        time.sleep(5)
-    else:
-        raise RuntimeError('Library scan still running; leave Jellyfin running and inspect progress')
-    run(['systemctl', 'is-active', '--quiet', 'jellyfin', 'docker', 'smbd', 'nmbd'])
-    assert not run(['dpkg', '--audit'], capture=True).strip()
-    progress('UPGRADE COMPLETE: library scan completed; playback/QSV verification remains')
+    verify_upgrade(token)
 
 
 if __name__ == '__main__':

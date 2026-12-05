@@ -46,6 +46,10 @@ including the metadata bind mount. Media symlinks are not followed. The private
 `/var/backups/zima-jellyfin-*` directory contains the archive, checksum, package
 versions and command log. Keep this directory until playback has been verified.
 
+API requests use `Authorization: MediaBrowser`, supported by Jellyfin 12. If the
+maintenance unit is restarted after the target packages are installed, it resumes
+verification using the original backup without reinstalling or stopping Jellyfin.
+
 An existing administrator session is required to check startup and trigger the
 mandatory full library scan. Tokens are never printed or saved separately.
 A migration/scan timeout leaves the server running for investigation. Before
