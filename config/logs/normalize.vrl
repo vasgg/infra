@@ -1,0 +1,52 @@
+# Only selected source metadata survives; Docker labels and journal fields may
+# contain credentials. The source timestamp remains authoritative, in UTC.
+raw = string(.message) ?? ""
+event_time = timestamp(.timestamp) ?? parse_timestamp(string(.timestamp) ?? "", format: "%+") ?? now()
+source = string(.source_type) ?? "unknown"
+service = string(.label."com.docker.compose.service") ?? string(.container_name) ?? string(._SYSTEMD_UNIT) ?? "unknown"
+project = string(.label."com.docker.compose.project") ?? "system"
+container = string(.container_name) ?? ""
+priority = string(.PRIORITY) ?? ""
+parsed, parse_error = parse_json(raw)
+. = {
+  "host": get_hostname!(),
+  "timestamp": event_time,
+  "service": service,
+  "project": project,
+  "source_type": source,
+  "message": raw
+}
+if container != "" { .container_name = container }
+if priority != "" { .priority = priority }
+if parse_error == null && is_object(parsed) { .event = parsed }
+
+# Remove sensitive keys recursively, including objects inside arrays.
+. = map_values(., recursive: true) -> |value| {
+  if is_object(value) {
+    filter(object!(value)) -> |key, _| {
+      !match(key, r'(?i)(password|passwd|secret|token|authorization|cookie|api[_-]?key|db_pass)')
+    }
+  } else { value }
+}
+if exists(.event) { .message = encode_json(.event) }
+
+# Redact recognized credentials in every string before the persistent buffer.
+# Plain-text key=value/header matches intentionally remove the rest of the line.
+. = map_values(., recursive: true) -> |value| {
+  if is_string(value) {
+    redact(string!(value), filters: [
+      r'(?is)-----BEGIN[^\r\n]*PRIVATE KEY-----.*',
+      r'\b(?:bot)?[0-9]{6,12}:[A-Za-z0-9_-]{20,}\b',
+      r'(?i)\b(?:postgres(?:ql)?|redis|amqps?|https?)://[^\s/@]+:[^\s/@]+@',
+      r'\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b',
+      r'(?im)\b[\w.-]*(?:password|passwd|secret|token|authorization|cookie|api[_-]?key|db_pass)[\w.-]*\b["\x27]?\s*[:=]\s*[^\r\n]*'
+    ])
+  } else { value }
+}
+# Promote useful structured fields without letting application data overwrite
+# the trusted host/service/source/time metadata.
+if is_string(.event.level) { .level = downcase!(.event.level) }
+if exists(.event.request_id) { .request_id = .event.request_id }
+if exists(.event.trace_id) { .trace_id = .event.trace_id }
+if exists(.event.status) { .status = .event.status }
+if exists(.event.duration) { .duration = .event.duration }

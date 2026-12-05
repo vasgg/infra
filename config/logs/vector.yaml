@@ -1,0 +1,55 @@
+data_dir: /var/lib/vector
+
+sources:
+  docker:
+    type: docker_logs
+    # Avoid ingesting the sink's own errors and creating a feedback loop.
+    exclude_containers: [infra-logs-victorialogs-1]
+  journal:
+    type: journald
+    # Ubuntu 24.04 has systemd 255; Vector rejects cross-boot reads on 250–257.
+    current_boot_only: true
+    since_now: true
+    # Container application output comes only from docker_logs.
+    include_units: [ssh.service, docker.service, containerd.service, cron.service]
+  internal:
+    type: internal_metrics
+    scrape_interval_secs: 15
+
+transforms:
+  normalize:
+    type: remap
+    inputs: [docker, journal]
+    file: config/logs/normalize.vrl
+    timezone: UTC
+    drop_on_error: true
+    drop_on_abort: true
+
+sinks:
+  victorialogs:
+    type: elasticsearch
+    inputs: [normalize]
+    endpoints: [http://127.0.0.1:9428/insert/elasticsearch/]
+    api_version: v8
+    compression: gzip
+    healthcheck:
+      enabled: false
+    query:
+      _msg_field: message
+      _time_field: timestamp
+      _stream_fields: host,service,project,source_type
+    batch:
+      max_bytes: 1048576
+      timeout_secs: 2
+    request:
+      timeout_secs: 30
+      retry_initial_backoff_secs: 1
+      retry_max_duration_secs: 30
+    buffer:
+      type: disk
+      max_size: 536870912
+      when_full: block
+  metrics:
+    type: prometheus_exporter
+    inputs: [internal]
+    address: 127.0.0.1:9598

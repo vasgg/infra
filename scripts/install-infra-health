@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+umask 077
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+[ "$ROOT" = "$HOME/projects/infra" ] || {
+    echo 'Install from ~/projects/infra on the server (unit paths are explicit).' >&2; exit 1;
+}
+cd "$ROOT"
+[ "$(loginctl show-user "$(id -un)" -p Linger --value)" = yes ] || {
+    echo 'User systemd requires linger to run after logout. Configure it before installation.' >&2; exit 1;
+}
+systemctl --user show-environment >/dev/null
+python3 scripts/infra-health.py --check >/dev/null
+systemd-analyze --user verify config/monitoring/infra-health.service config/monitoring/infra-health.timer
+destination="$HOME/.config/systemd/user"
+mkdir -p "$destination" "$HOME/.local/state/infra-health"
+chmod 700 "$HOME/.local/state/infra-health"
+saved=$(mktemp -d "$HOME/.local/state/infra-health/install-before.XXXXXX")
+for unit in infra-health.service infra-health.timer; do
+    if [ -e "$destination/$unit" ]; then cp -p "$destination/$unit" "$saved/"; fi
+    install -m 644 "config/monitoring/$unit" "$destination/$unit"
+done
+systemctl --user daemon-reload
+systemctl --user start infra-health.service
+systemctl --user enable --now infra-health.timer
+systemctl --user is-enabled infra-health.timer
+systemctl --user list-timers infra-health.timer --no-pager

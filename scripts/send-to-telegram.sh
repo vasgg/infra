@@ -1,31 +1,40 @@
 #!/bin/sh
-# Post-backup hook: sends backup file to Telegram via Bot API.
-# Auto-executed by tiredofit/db-backup after each job.
-# $1 = exit code (NOT file path), so we find the most recent backup file.
-# Always exits 0 so a Telegram failure never breaks the backup process.
-
-[ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ] && exit 0
-
-BACKUP_FILE=$(find /backup -name '*.zst' -type f -exec ls -1t {} + 2>/dev/null | head -1)
-
-if [ -z "$BACKUP_FILE" ] || [ ! -f "$BACKUP_FILE" ]; then
-    echo "[telegram] no .zst file found in /backup" >&2
-    exit 0
+set -eu
+umask 077
+[ -n "${TELEGRAM_BOT_TOKEN:-}" ] && [ -n "${TELEGRAM_CHAT_ID:-}" ] || exit 0
+[ "${1:-1}" = 0 ] && [ "${11:-1}" = 0 ] || exit 0
+filename=${8:-}
+case "$filename" in ''|*/*|.*) echo '[telegram] invalid archive filename' >&2; exit 1 ;; esac
+archive=/backup/$filename
+[ -s "$archive" ] || { echo '[telegram] archive missing' >&2; exit 1; }
+size=$(wc -c < "$archive")
+response=$(mktemp)
+trap 'rm -f "$response"' EXIT HUP INT TERM
+sent=false
+if [ "$size" -gt 52428800 ]; then
+    if curl -fs --connect-timeout 10 --max-time 120 \
+        "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+        --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+        --data-urlencode "text=Backup local only: ${filename} (${size} bytes), exceeds Telegram limit" > "$response"; then
+        sent=true
+    fi
+else
+    if curl -fs --connect-timeout 10 --max-time 120 \
+        "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
+        --form-string "chat_id=${TELEGRAM_CHAT_ID}" \
+        -F "document=@${archive}" \
+        --form-string "caption=Backup OK: ${filename} (${size} bytes)" > "$response"; then
+        sent=true
+    fi
 fi
-
-FILENAME=$(basename "$BACKUP_FILE")
-FILE_SIZE=$(wc -c < "$BACKUP_FILE")
-SIZE_H=$((FILE_SIZE / 1024))
-[ "$SIZE_H" -ge 1024 ] && SIZE_H="$((SIZE_H / 1024))MB" || SIZE_H="${SIZE_H}KB"
-
-if [ "$FILE_SIZE" -gt 52428800 ]; then
-    curl -sf -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-        -d chat_id="${TELEGRAM_CHAT_ID}" \
-        -d text="Backup OK: ${FILENAME} (${SIZE_H}) — exceeds 50MB Telegram limit, file saved locally only" || true
-    exit 0
+if [ "$sent" = true ] && jq -e '.ok == true' "$response" > /dev/null 2>&1; then
+    rm -f /backup/.telegram-failed
+    if [ "$size" -gt 52428800 ]; then
+        echo '[telegram] size limit: archive remains local' >&2
+    fi
+else
+    date -u +%Y-%m-%dT%H:%M:%SZ > /backup/.telegram-failed
+    echo '[telegram] delivery failed; local backup is retained' >&2
 fi
-
-curl -sf -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
-    -F chat_id="${TELEGRAM_CHAT_ID}" \
-    -F document=@"${BACKUP_FILE}" \
-    -F caption="OK: ${FILENAME} (${SIZE_H})" || true
+# Delivery status is separate from the successful database backup.
+exit 0

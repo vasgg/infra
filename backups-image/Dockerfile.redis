@@ -1,0 +1,10 @@
+FROM tiredofit/db-backup@sha256:761d8613c2c5921ea71f91408eadfe2ad43294c0731abc5b5e0cfc241696e08a
+
+COPY redis.sh /assets/infra/redis.sh
+# Fail closed if the upstream helpers or scheduler change. Other jobs keep their old image.
+RUN echo '7b57d7e15261856a6622aacb69c14d45c8bc2d52d18ad5734071a8101739b44b  /assets/functions/10-db-backup' | sha256sum -c - \
+    && echo '80e7db6810b2aa1e43ebcd986166e555cbb58c2812f16305743c2f03f7b7619b  /assets/dbbackup/template-dbbackup/run' | sha256sum -c - \
+    && printf '\nsource /assets/infra/redis.sh\n' >> /assets/functions/10-db-backup \
+    && sed -i 's/^        check_availability$/        if [ "${dbtype,,}" != redis ]; then check_availability; fi/' /assets/dbbackup/template-dbbackup/run \
+    && bash -n /assets/infra/redis.sh \
+    && bash -n /assets/dbbackup/template-dbbackup/run

@@ -1,0 +1,200 @@
+{
+  "tests": [
+    {
+      "name": "docker metadata",
+      "inputs": [
+        {
+          "insert_at": "normalize",
+          "type": "log",
+          "log_fields": {
+            "message": "hello",
+            "source_type": "docker_logs",
+            "timestamp": "2026-10-11T19:00:00Z",
+            "container_name": "infra-postgres-1",
+            "label": {
+              "com.docker.compose.service": "postgres",
+              "com.docker.compose.project": "infra",
+              "secret": "dummy-hidden"
+            }
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "extract_from": "normalize",
+          "conditions": [
+            {
+              "type": "vrl",
+              "source": ".service == \"postgres\" && .project == \"infra\" && !exists(.label) && .message == \"hello\" && .timestamp == t'2026-10-11T19:00:00Z'"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "journal metadata",
+      "inputs": [
+        {
+          "insert_at": "normalize",
+          "type": "log",
+          "log_fields": {
+            "message": "journal",
+            "source_type": "journald",
+            "_SYSTEMD_UNIT": "ssh.service",
+            "PRIORITY": "3",
+            "_CMDLINE": "dummy-sensitive"
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "extract_from": "normalize",
+          "conditions": [
+            {
+              "type": "vrl",
+              "source": ".service == \"ssh.service\" && .priority == \"3\" && !exists(._CMDLINE)"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "recursive json",
+      "inputs": [
+        {
+          "insert_at": "normalize",
+          "type": "log",
+          "log_fields": {
+            "message": "{\"message\": \"hello\", \"level\": \"ERROR\", \"request_id\": \"r1\", \"trace_id\": \"t1\", \"status\": 503, \"duration\": 0.2, \"host\": \"untrusted\", \"token\": \"dummy-hidden\", \"nested\": [{\"Password\": [\"dummy-hidden\", \"dummy-other\"], \"safe\": \"keep\", \"headers\": {\"Cookie\": [\"dummy-hidden\"], \"Authorization\": \"dummy-hidden\"}}]}"
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "extract_from": "normalize",
+          "conditions": [
+            {
+              "type": "vrl",
+              "source": "!contains(encode_json(.), \"dummy-hidden\") && !contains(encode_json(.), \"dummy-other\") && .event.nested[0].safe == \"keep\" && .level == \"error\" && .request_id == \"r1\" && .status == 503 && .host != \"untrusted\""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "plain credentials",
+      "inputs": [
+        {
+          "insert_at": "normalize",
+          "type": "log",
+          "log_fields": {
+            "message": "connecting postgresql://user:dummy-hidden@db/db\nAuthorization: Bearer dummy-hidden\npassword=\"dummy-hidden\""
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "extract_from": "normalize",
+          "conditions": [
+            {
+              "type": "vrl",
+              "source": "!contains(string!(.message), \"dummy-hidden\") && contains(string!(.message), \"REDACTED\")"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "telegram and jwt",
+      "inputs": [
+        {
+          "insert_at": "normalize",
+          "type": "log",
+          "log_fields": {
+            "message": "https://api.telegram.org/bot123456789:abcdefghijklmnopqrstuvwx/sendMessage eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.fakeSignature"
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "extract_from": "normalize",
+          "conditions": [
+            {
+              "type": "vrl",
+              "source": "!contains(string!(.message), \"abcdefghijklmnopqrstuvwx\") && !contains(string!(.message), \"eyJhbGci\")"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "malformed json",
+      "inputs": [
+        {
+          "insert_at": "normalize",
+          "type": "log",
+          "log_fields": {
+            "message": "{\"secret\":\"dummy-hidden\",invalid"
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "extract_from": "normalize",
+          "conditions": [
+            {
+              "type": "vrl",
+              "source": "!contains(string!(.message), \"dummy-hidden\")"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "health kept",
+      "inputs": [
+        {
+          "insert_at": "normalize",
+          "type": "log",
+          "log_fields": {
+            "message": "GET /health 200"
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "extract_from": "normalize",
+          "conditions": [
+            {
+              "type": "vrl",
+              "source": ".message == \"GET /health 200\""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "nested string",
+      "inputs": [
+        {
+          "insert_at": "normalize",
+          "type": "log",
+          "log_fields": {
+            "message": "{\"items\": [{\"url\": \"https://user:dummy-hidden@host/path\"}]}"
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "extract_from": "normalize",
+          "conditions": [
+            {
+              "type": "vrl",
+              "source": "!contains(encode_json(.), \"dummy-hidden\")"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

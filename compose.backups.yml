@@ -1,0 +1,102 @@
+name: infra-backups
+
+x-backup: &backup
+  image: infra-db-backup:retention-1
+  build: ./backups-image
+  restart: unless-stopped
+  mem_limit: 128M
+  cpus: 0.5
+  networks: [infra]
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+x-common-env: &common-env
+  path: ./config/backups/common.env
+  format: raw
+
+x-hooks: &hooks
+  type: bind
+  source: ./scripts
+  target: /infra-scripts
+  read_only: true
+
+services:
+  e-bu:
+    <<: *backup
+    env_file:
+      - *common-env
+      - {path: ./config/backups/projects/e-bu.env, format: raw}
+    volumes:
+      - ./backups/e-bu:/backup
+      - *hooks
+  friendly-poker:
+    <<: *backup
+    env_file:
+      - *common-env
+      - {path: ./config/backups/projects/friendly-poker.env, format: raw}
+    volumes:
+      - ./backups/friendly-poker:/backup
+      - *hooks
+  today-is:
+    <<: *backup
+    env_file:
+      - *common-env
+      - {path: ./config/backups/projects/today-is.env, format: raw}
+    volumes:
+      - ./backups/today-is:/backup
+      - *hooks
+  nephrobot:
+    <<: *backup
+    env_file:
+      - *common-env
+      - {path: ./config/backups/projects/nephrobot.env, format: raw}
+    volumes:
+      - ./backups/nephrobot:/backup
+      - *hooks
+  # Service names become DNS aliases on the shared network: reserve redis for the DB.
+  redis-backup:
+    <<: *backup
+    image: infra-db-backup:redis-2
+    build:
+      context: ./backups-image
+      dockerfile: Dockerfile.redis
+    env_file:
+      - *common-env
+      - {path: ./config/backups/projects/redis.env, format: raw}
+    volumes:
+      - ./backups/redis:/backup
+      - *hooks
+  new-praxis:
+    <<: *backup
+    env_file:
+      - *common-env
+      - {path: ./config/backups/projects/new-praxis.env, format: raw}
+    volumes:
+      - ./backups/new-praxis:/backup
+      - *hooks
+      - type: bind
+        source: ${PRAXIS_DATA_DIR:?Set PRAXIS_DATA_DIR in config/backups/.env}
+        target: /source
+        read_only: true
+        bind: {create_host_path: false}
+  logbook:
+    <<: *backup
+    env_file:
+      - *common-env
+      - {path: ./config/backups/projects/logbook.env, format: raw}
+    volumes:
+      - ./backups/logbook:/backup
+      - *hooks
+      - type: bind
+        source: ${LOGBOOK_DATA_DIR:?Set LOGBOOK_DATA_DIR in config/backups/.env}
+        target: /source
+        read_only: true
+        bind: {create_host_path: false}
+
+networks:
+  infra:
+    external: true
+    name: infra

@@ -18,6 +18,13 @@ Time: ${TIMESTAMP}
 
 ${BODY}"
 
-curl -sf -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-    -d chat_id="${TELEGRAM_CHAT_ID}" \
-    -d text="${TEXT}" || true
+umask 077
+RESPONSE=$(mktemp)
+trap 'rm -f "$RESPONSE"' EXIT HUP INT TERM
+if ! curl -fs --connect-timeout 10 --max-time 30 \
+    "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+    --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+    --data-urlencode "text=${TEXT}" > "$RESPONSE" \
+    || ! jq -e '.ok == true' "$RESPONSE" > /dev/null 2>&1; then
+    echo '[telegram] failure notification could not be delivered' >&2
+fi

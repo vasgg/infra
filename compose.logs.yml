@@ -1,0 +1,30 @@
+name: infra-logs
+
+services:
+  victorialogs:
+    image: victoriametrics/victoria-logs:v1.53.0@sha256:251121fa882af99b95ba0c230a4a2f412ea602d2698c64a96c58dc9842bb755d
+    restart: unless-stopped
+    command:
+      - -storageDataPath=/storage
+      - -httpListenAddr=:9428
+      - -retentionPeriod=7d
+      - -retention.maxDiskSpaceUsageBytes=10GiB
+      - -storage.minFreeDiskSpaceBytes=5GiB
+      - -memory.allowedBytes=512MiB
+    ports:
+      - "127.0.0.1:9428:9428"
+    volumes:
+      - logs_data:/storage
+    mem_limit: 1G
+    cpus: 1.0
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  logs_data:

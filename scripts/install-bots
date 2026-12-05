@@ -1,0 +1,81 @@
+#!/bin/sh
+# Install user services without changing bot code, dependencies or databases.
+set -eu
+base=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+units="$HOME/.config/systemd/user"
+projects="logbook_robot today_is friendly_poker nephrobot LeonardoAI modeling_bot keyword_seeker_robot new_praxis_bot english_buddy_bot english_buddy_worker english_buddy_scheduler english_buddy_webapp"
+case "${1:-}" in
+    "") ;;
+    --english-buddy-only)
+        projects="english_buddy_bot english_buddy_worker english_buddy_scheduler english_buddy_webapp"
+        ;;
+    *) echo "Usage: $0 [--english-buddy-only]" >&2; exit 2 ;;
+esac
+mkdir -p "$units"
+loginctl enable-linger
+for project in $projects; do
+    workdir="$HOME/projects/$project"
+    launch="bot-run"
+    case "$project" in
+        keyword_seeker_robot) launch="python main.py" ;;
+        english_buddy_*)
+            workdir="$HOME/projects/buddies/english_buddy_bot"
+            case "$project" in
+                english_buddy_bot) launch="--env-file .env bot-run" ;;
+                english_buddy_worker) launch="--env-file .env worker-run --workers 1" ;;
+                english_buddy_scheduler) launch="--env-file .env scheduler-run --skip-first-run" ;;
+                english_buddy_webapp) launch="--env-file .env webapp-run --host 0.0.0.0 --port 8881 --no-reload" ;;
+            esac
+            ;;
+    esac
+    cat > "$units/bot-$project.service" <<EOF
+[Unit]
+Description=Bot project service $project
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+WorkingDirectory=$workdir
+ExecStart=$HOME/.local/bin/uv run --no-sync $launch
+ExecStopPost=$HOME/.local/bin/uv run --offline --no-project --python /usr/bin/python3 python $base/scripts/bot-watch.py record %n
+Restart=always
+RestartSec=15
+KillSignal=SIGTERM
+KillMode=control-group
+TimeoutStopSec=60
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
+UMask=0077
+
+[Install]
+WantedBy=default.target
+EOF
+done
+cat > "$units/bot-watch.service" <<EOF
+[Unit]
+Description=Independent Telegram bot process monitoring
+
+[Service]
+Type=oneshot
+ExecStart=$HOME/.local/bin/uv run --offline --no-project --python /usr/bin/python3 python $base/scripts/bot-watch.py check
+TimeoutStartSec=120
+UMask=0077
+EOF
+cat > "$units/bot-watch.timer" <<EOF
+[Unit]
+Description=Check Telegram bot processes every minute
+
+[Timer]
+OnBootSec=60
+OnUnitInactiveSec=60
+AccuracySec=5
+Unit=bot-watch.service
+
+[Install]
+WantedBy=timers.target
+EOF
+systemctl --user daemon-reload
+for project in $projects; do
+    systemctl --user enable --now "bot-$project.service"
+done
+systemctl --user enable --now bot-watch.timer

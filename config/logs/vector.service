@@ -1,0 +1,39 @@
+[Unit]
+Description=Vector log collector for Contabo
+After=network-online.target docker.service systemd-journald.service
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=vector
+Group=vector
+SupplementaryGroups=docker systemd-journal
+WorkingDirectory=/etc/vector
+ExecStartPre=/usr/local/bin/vector validate --skip-healthchecks /etc/vector/vector.yaml
+ExecStart=/usr/local/bin/vector --config /etc/vector/vector.yaml
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=60
+StateDirectory=vector
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/vector
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+MemoryHigh=256M
+MemoryMax=512M
+CPUQuota=50%
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target

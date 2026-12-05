@@ -7,4 +7,7 @@ wheels/
 
 .venv
 .env
-backups/
+/backups/
+config/backups/*.env
+config/backups/projects/*.env
+config/backups/.env

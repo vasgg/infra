@@ -1,0 +1,36 @@
+#!/bin/sh
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$ROOT"
+compose() {
+    docker compose --env-file config/backups/.env -p infra-backups -f compose.backups.yml "$@"
+}
+command=${1:-help}
+case "$command" in
+    build) shift; compose build "$@" ;;
+    up) shift; compose up -d --no-deps --pull never "$@" ;;
+    stop) shift; compose stop "$@" ;;
+    status)
+        compose ps
+        for project in $(compose ps --services --status running); do
+            printf '%s: ' "$project"
+            compose exec -T "$project" sh -c '
+                cat /backup/.last-success 2>/dev/null || echo "no successful backup yet"
+                if [ -f /backup/.telegram-failed ]; then echo "Telegram delivery failed"; fi
+            '
+        done
+        ;;
+    list) compose config --services ;;
+    validate) compose config --quiet ;;
+    logs) shift; compose logs --tail 100 "$@" ;;
+    run)
+        [ "$#" -eq 2 ] || { echo "Usage: $0 run PROJECT" >&2; exit 2; }
+        project=$2
+        compose config --services | grep -Fx -- "$project" >/dev/null || exit 2
+        compose exec -T "$project" /infra-scripts/manual-backup.sh
+        ;;
+    *)
+        echo "Usage: $0 {build|up|stop|status|list|validate|logs|run PROJECT}"
+        [ "$command" = help ] || exit 2
+        ;;
+esac

@@ -1,0 +1,12 @@
+[Unit]
+Description=Infra backup and log health checks
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/projects/infra
+ExecStart=/usr/bin/python3 %h/projects/infra/scripts/infra-health.py --run
+TimeoutStartSec=180
+UMask=0077
+NoNewPrivileges=true
+MemoryMax=128M
+CPUQuota=25%

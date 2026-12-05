@@ -1,0 +1,79 @@
+#!/bin/sh
+# Native installation, or resumption of the verified incomplete installation.
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+[ "$(id -u)" -eq 0 ] || { echo "Run: sudo ./scripts/install-vector" >&2; exit 1; }
+[ "$(uname -m)" = x86_64 ] || { echo "This pinned archive is for x86_64 Linux" >&2; exit 1; }
+mode=${1:-install}
+[ "$#" -le 1 ] || { echo "Usage: $0 [--resume]" >&2; exit 2; }
+case "$mode" in
+    install)
+        for path in /usr/local/bin/vector /etc/vector /etc/systemd/system/vector.service /usr/lib/systemd/system/vector.service /lib/systemd/system/vector.service; do
+            [ ! -e "$path" ] || { echo "Existing Vector installation: $path; review separately" >&2; exit 1; }
+        done
+        command -v vector >/dev/null 2>&1 && { echo "Vector is already on PATH" >&2; exit 1; }
+        getent passwd vector >/dev/null && { echo "The vector account already exists" >&2; exit 1; }
+        ;;
+    --resume)
+        # This is not an upgrade path: accept only our known, stopped partial install.
+        [ "$(systemctl is-active vector.service || true)" = inactive ]
+        [ "$(systemctl is-enabled vector.service || true)" = disabled ]
+        printf '%s  %s\n' \
+            275d0efbd3288fa5028bc9acc477cd38198aea93360c96f0e8989d775b3e179b /usr/local/bin/vector \
+            cc65b9fc00233659bf46d12ea2c51f4db8d9b9f58c99c091bdd1089b27555d5b /etc/vector/vector.yaml | sha256sum -c -
+        cmp "$ROOT/config/logs/normalize.vrl" /etc/vector/config/logs/normalize.vrl
+        cmp "$ROOT/config/logs/vector.service" /etc/systemd/system/vector.service
+        [ "$(getent passwd vector | cut -d: -f6,7)" = /var/lib/vector:/usr/sbin/nologin ]
+        for group in docker systemd-journal; do
+            id -Gn vector | tr ' ' '\n' | grep -Fx "$group" >/dev/null
+        done
+        ;;
+    *) echo "Usage: $0 [--resume]" >&2; exit 2 ;;
+esac
+getent group docker >/dev/null
+getent group systemd-journal >/dev/null
+curl -fsS --max-time 5 http://127.0.0.1:9428/health >/dev/null
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT HUP INT TERM
+if [ "$mode" = install ]; then
+    archive=vector-0.59.0-x86_64-unknown-linux-gnu.tar.gz
+    curl -fSL --connect-timeout 15 --max-time 300 --retry 2 \
+        "https://github.com/vectordotdev/vector/releases/download/v0.59.0/$archive" -o "$stage/$archive"
+    printf '%s  %s\n' fb15878d1cd68445e0658792a8fa7ccf02ae8a353c6cc5d6fe867b171993e19f "$stage/$archive" | sha256sum -c -
+    tar -xzf "$stage/$archive" -C "$stage"
+    binary=$stage/vector-x86_64-unknown-linux-gnu/bin/vector
+else
+    binary=/usr/local/bin/vector
+fi
+cd "$ROOT"
+# Validate host compatibility before changing users or installed files. Use a
+# disposable data directory so validation cannot lock the production buffer.
+mkdir "$stage/data"
+sed "s|^data_dir:.*|data_dir: $stage/data|" config/logs/vector.yaml > "$stage/vector.yaml"
+"$binary" validate --skip-healthchecks "$stage/vector.yaml"
+"$binary" test config/logs/vector.yaml tests/vector.json
+# Check the unit before installing anything; use the already verified binary.
+sed "s|/usr/local/bin/vector|$binary|g" config/logs/vector.service > "$stage/vector.service"
+systemd-analyze verify "$stage/vector.service"
+if [ "$mode" = install ]; then
+    useradd --system --user-group --home-dir /var/lib/vector --shell /usr/sbin/nologin vector
+    usermod -a -G docker,systemd-journal vector
+    install -o root -g root -m 0755 "$binary" /usr/local/bin/vector
+else
+    rollback=$(mktemp -d /var/backups/vector-install.XXXXXX)
+    cp -a /etc/vector "$rollback/"
+    cp -a /etc/systemd/system/vector.service "$rollback/"
+    echo "Previous configuration saved in $rollback"
+fi
+install -d -o root -g root -m 0755 /etc/vector/config/logs
+install -o root -g root -m 0644 config/logs/vector.yaml /etc/vector/vector.yaml
+install -o root -g root -m 0644 config/logs/normalize.vrl /etc/vector/config/logs/normalize.vrl
+install -d -o vector -g vector -m 0700 /var/lib/vector
+install -o root -g root -m 0644 config/logs/vector.service /etc/systemd/system/vector.service
+cd /etc/vector
+runuser -u vector -- /usr/local/bin/vector validate --skip-healthchecks /etc/vector/vector.yaml
+systemctl daemon-reload
+systemctl enable --now vector.service
+systemctl is-active --quiet vector.service
+curl --retry 5 --retry-connrefused --retry-delay 1 -fsS --max-time 5 http://127.0.0.1:9598/metrics >/dev/null
+echo "Vector installed and active. Verify ingestion with the acceptance commands in docs/logs.md."
