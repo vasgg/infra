@@ -2,7 +2,7 @@
 
 ## Схема и границы этого шага
 
-VictoriaLogs 1.53.0 работает отдельным Compose-проектом `infra-logs`.
+VictoriaLogs 1.55.0 работает отдельным Compose-проектом `infra-logs`.
 Образ закреплён версией и digest. Данные — Docker volume `infra-logs_logs_data`.
 Vector 0.59.0 устанавливается нативной systemd-службой, бинарный архив проверяется
 по закреплённому SHA256. Foundation подключается отдельно, VPS в Тбилиси выключен.
