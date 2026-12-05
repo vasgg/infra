@@ -1,0 +1,28 @@
+{
+  "name": "zima-portainer",
+  "services": {
+    "portainer": {
+      "image": "portainer/portainer-ce:2.45.4@sha256:18616fff2998f8ca0e8ebe7f028658ae1682859cf43f212f81a849c1093ad639",
+      "container_name": "portainer",
+      "restart": "always",
+      "network_mode": "bridge",
+      "ports": [
+        "8000:8000",
+        "9443:9443"
+      ],
+      "volumes": [
+        "portainer_data:/data",
+        "/var/run/docker.sock:/var/run/docker.sock"
+      ],
+      "logging": {
+        "driver": "json-file",
+        "options": {}
+      }
+    }
+  },
+  "volumes": {
+    "portainer_data": {
+      "external": true
+    }
+  }
+}

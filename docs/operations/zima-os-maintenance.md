@@ -62,3 +62,16 @@ preserve the failed state separately, and keep the metadata bind mount intact.
 Do not simply downgrade packages against an already migrated database. After any
 update or recovery, verify library contents, account access and actual playback
 with QSV, including the Shield MPEG-4 episode used for compatibility checks.
+
+## Portainer
+
+The source manifest is `config/services/zima-portainer.compose.yaml`; its deployed
+copy is `/home/vasg/portainer-maintenance/compose.yaml`. It uses the existing external
+`portainer_data` volume, Docker socket, bridge network and ports 8000/9443.
+Manage it with `docker compose -f <manifest> ...`, preserving the project name.
+
+Before updating, retain the old image and stop Portainer to archive all of `/data`.
+Keep the archive, checksum and runtime configuration in a private recovery directory
+outside Git. After an update check the API version, existing administrator, TLS
+certificate, data mount, port bindings and restart count. Restore the saved data
+as well as the image when rolling back a database migration.
