@@ -167,3 +167,5 @@ cat ~/backup.sql | docker exec -i infra-postgres-1 psql -U postgres -d new_db
 - [Zima OS maintenance](docs/operations/zima-os-maintenance.md)
 
 - [Home Assistant on Blade](docs/operations/blade-homeassistant.md)
+
+- [Contabo container maintenance](docs/operations/contabo-containers.md)
