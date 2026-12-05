@@ -41,3 +41,30 @@ No automatic package removal is performed, retaining previous kernels.
 
 The maintenance script does not grant persistent sudo access or disclose
 application secrets in its operator-readable progress files.
+
+## Verified run: 2026-12-05
+
+- Installed 75 upgrades and 8 new packages with no removals. After refreshing
+  package indexes, the initially phased nftables updates were also eligible;
+  no phasing override was used. No package updates remain pending.
+- Rebooted into `6.8.0-155-generic`, from `6.8.0-147-generic`.
+- Docker Engine is `29.10.1`, containerd `2.4.2`, Compose `5.8.1`.
+- All 13 pre-existing running containers returned automatically. PostgreSQL,
+  Redis and Uptime Kuma are healthy; container restart counters are zero.
+- All 12 bot/application services are active with zero restart counters.
+  All nine polling bots reported starting polling; startup logs had no checked
+  error markers. English Buddy on port 8881 and VictoriaLogs health returned 200.
+- PostgreSQL `SELECT 1`, Caddy configuration validation, and Kuma's upstream
+  connectivity passed. Origin HTTPS passed certificate validation and returned
+  its normal redirect. Cloudflare rejected the automated public-hostname request
+  with 403/1010, so that request is not recorded as an end-to-end browser pass.
+- All seven backup containers retained a nonempty success receipt. This check
+  did not trigger additional backup notifications or test database restores.
+- `eth0` became `routable (configured)` and wait-online completed successfully
+  after the update/reboot. No network configuration or service masking was needed;
+  the previous failure's exact cause was not independently established.
+- No failed system/user units, package consistency errors, or pending reboot.
+- Root-only backup: `/var/backups/contabo-os-20261205-O78PCP`.
+
+These checks establish service startup and selected health paths, not a manual
+exercise of every bot interaction or a test restoration of the complete archive.
