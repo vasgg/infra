@@ -12,7 +12,8 @@ copy with the new image without network access before changing the production
 Compose image. CasaOS metadata and other Compose settings are preserved.
 
 Recovery data lives in a root-only `/DATA/Backup/homeassistant-upgrade-*`
-directory: original Compose, runtime configuration, full config archive, checksum,
+directory: original Compose, a rollback Compose targeting the actual previous image,
+runtime configuration, full config archive, checksum,
 a retained local image tag and detailed logs. These files contain credentials;
 keep them out of Git and chat. After startup, check the UI, authentication,
 integrations, Repairs and logs. HTTP availability alone does not verify devices.
@@ -24,8 +25,9 @@ if changing the container UID or granting another operator configuration access.
 Before the Compose change, failures restart the original container. After the
 change, investigate migration/container state before recovery. To roll back,
 stop Home Assistant, preserve the failed config separately, restore the complete
-saved config and original Compose, and recreate the original service using the
-saved image. Downgrading only the image does not undo database or settings
+saved config and `rollback-compose.yml`, and recreate the original service with
+its original project name using the saved image. CasaOS may declare a different
+image than the one actually running, so the original Compose alone is not enough. Downgrading only the image does not undo database or settings
 migrations. Keep all recovery files until functional checks succeed.
 
 See the [official container maintenance guide](https://www.home-assistant.io/common-tasks/container/).

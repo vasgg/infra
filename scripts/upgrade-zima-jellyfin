@@ -147,6 +147,9 @@ if __name__ == '__main__':
     try:
         main()
     except Exception as error:
+        if isinstance(error, AssertionError):
+            # Assertion messages are static preflight diagnostics, never input data.
+            progress('Check failed: ' + str(error))
         # Never expose HTTP objects, database values or child command output.
         progress('UPGRADE STOPPED (' + type(error).__name__ + '); inspect private log and package state')
         if LOG:

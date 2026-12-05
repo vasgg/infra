@@ -71,9 +71,27 @@ def main():
     original = COMPOSE.read_text()
     model = compose_config(COMPOSE)
     assert set(model['services']) == {service}, 'Review additional services'
-    assert model['services'][service]['image'] == old_image, 'Compose differs from running image'
+    declared = model['services'][service]
+    declared_image = declared['image']
+    assert re.fullmatch(re.escape(old_image.rsplit(':', 1)[0]) + r':[A-Za-z0-9_.-]+', declared_image), 'Unexpected Compose image repository'
+    progress('Running image: ' + old_image + '; CasaOS image declaration: ' + declared_image)
+    expected_mounts = []
+    for mount in declared.get('volumes', []):
+        if mount['type'] == 'bind':
+            source = str(Path(mount['source']).resolve())
+        else:
+            assert mount['type'] == 'volume', 'Review nonstandard mounts'
+            source = model['volumes'][mount['source']]['name']
+        expected_mounts.append((mount['type'], source, mount['target'], not mount.get('read_only', False)))
+    actual_mounts = [(m['Type'], str(Path(m['Source']).resolve()) if m['Type'] == 'bind' else m['Name'],
+                      m['Destination'], m['RW']) for m in before['Mounts']]
+    assert sorted(expected_mounts) == sorted(actual_mounts), 'Compose mounts differ from running container'
+    assert declared.get('network_mode') == before['HostConfig']['NetworkMode'] == 'host', 'Review network settings before update'
+    assert declared.get('privileged', False) == before['HostConfig']['Privileged'], 'Privilege settings differ'
+    assert not declared.get('ports') and not before['HostConfig'].get('PortBindings'), 'Review port bindings'
+    assert sorted(declared.get('cap_add', [])) == sorted(before['HostConfig'].get('CapAdd') or []), 'Capability settings differ'
     # Change only the unique image scalar; retain CasaOS metadata and comments.
-    pattern = r'(?m)^(\s*image:\s*)([\'\"]?)' + re.escape(old_image) + r'\2(\s*(?:#.*)?)$'
+    pattern = r'(?m)^(\s*image:\s*)([\'\"]?)' + re.escape(declared_image) + r'\2(\s*(?:#.*)?)$'
     replacement, count = re.subn(pattern, lambda m: m[1] + m[2] + image + m[2] + m[3], original)
     assert count == 1, 'Cannot identify a unique literal image declaration'
     candidate = COMPOSE.with_name('docker-compose.maintenance.yml')
@@ -81,7 +99,7 @@ def main():
     try:
         candidate.write_text(replacement)
         proposed = compose_config(candidate)
-        proposed['services'][service]['image'] = old_image
+        proposed['services'][service]['image'] = declared_image
         assert proposed == model, 'Unexpected Compose configuration change'
     finally:
         candidate.unlink(missing_ok=True)
@@ -91,6 +109,8 @@ def main():
     rollback_tag = 'local/homeassistant-rollback:' + BACKUP.name.removeprefix('homeassistant-upgrade-')
     run(['docker', 'tag', before['Image'], rollback_tag])
     (BACKUP / 'rollback-image.txt').write_text(rollback_tag + '\n')
+    rollback_compose = re.sub(pattern, lambda m: m[1] + m[2] + rollback_tag + m[2] + m[3], original)
+    (BACKUP / 'rollback-compose.yml').write_text(rollback_compose)
     progress('Downloading Home Assistant ' + VERSION + '; current service remains running')
     run(['docker', 'pull', image])
     progress('Stopping Home Assistant for a consistent configuration/database backup')
@@ -169,6 +189,9 @@ if __name__ == '__main__':
     try:
         main()
     except Exception as error:
+        if isinstance(error, AssertionError):
+            # Assertion messages are static preflight diagnostics, never input data.
+            progress('Check failed: ' + str(error))
         progress('UPGRADE STOPPED (' + type(error).__name__ + '); inspect private log')
         if LOG:
             LOG.write('\nFailure: ' + str(error) + '\n')
