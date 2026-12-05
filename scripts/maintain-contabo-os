@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Ubuntu 24.04 maintenance for Contabo; run through a root systemd transient unit.
+set -Eeuo pipefail
+umask 077
+[[ $EUID == 0 && $(hostname -s) == contabo ]]
+source /etc/os-release
+[[ $ID == ubuntu && $VERSION_ID == 24.04 ]]
+operator=vasg
+operator_uid=$(id -u "$operator")
+report=/home/vasg/os-maintenance-20261205
+install -d -m 700 -o "$operator" -g "$operator" "$report"
+backup=$(mktemp -d /var/backups/contabo-os-20261205-XXXXXX)
+exec >>"$backup/upgrade.log" 2>&1
+exec 9>/run/lock/contabo-os-maintenance.lock
+flock -n 9
+phase() {
+    printf '%s %s\n' "$(date -Is)" "$*" > "$report/status"
+    chown "$operator:$operator" "$report/status"
+    printf '%s\n' "$*"
+}
+userctl() {
+    runuser -u "$operator" -- env XDG_RUNTIME_DIR="/run/user/$operator_uid" systemctl --user "$@"
+}
+mapfile -t containers < <(docker ps -q)
+mapfile -t services < <(userctl list-units 'bot-*.service' --state=running --no-legend --plain | awk '{print $1}')
+[[ ${#containers[@]} -gt 0 && ${#services[@]} -gt 0 ]]
+stopped=0
+recover() {
+    code=$?
+    trap - EXIT
+    if (( code != 0 )); then
+        if (( stopped )); then
+            docker start "${containers[@]}" || true
+            userctl start "${services[@]}" || true
+        fi
+        phase "FAILED exit=$code backup=$backup; reboot not scheduled"
+    fi
+    exit "$code"
+}
+trap recover EXIT
+phase "PREFLIGHT backup=$backup"
+[[ $(df --output=avail -k / | tail -n1) -gt 10485760 ]]
+[[ -z $(dpkg --audit) ]]
+loginctl show-user "$operator" -p Linger --value | grep -qx yes
+/usr/sbin/sshd -t
+docker inspect "${containers[@]}" > "$backup/containers.json"
+dpkg-query -W > "$backup/packages-before.tsv"
+apt-mark showmanual > "$backup/manual-packages.txt"
+userctl list-unit-files > "$backup/user-unit-files.txt"
+systemctl list-unit-files > "$backup/system-unit-files.txt"
+journalctl -b -u systemd-networkd -u systemd-networkd-wait-online --no-pager > "$backup/network-before.log"
+# Expose only network settings, never the full system or application environment.
+python3 - "$report/network-before.json" <<'PY'
+import json, pathlib, subprocess, sys, yaml
+result = {}
+for path in pathlib.Path("/etc/netplan").glob("*.yaml"):
+    config = yaml.safe_load(path.read_text()) or {}
+    result[path.name] = {
+        name: {k: v for k, v in values.items() if k in
+               {"dhcp4", "dhcp6", "accept-ra", "addresses", "routes", "gateway4", "gateway6", "optional", "optional-addresses", "link-local"}}
+        for name, values in config.get("network", {}).get("ethernets", {}).items()
+    }
+result["networkctl"] = subprocess.check_output(["networkctl", "status", "eth0", "--no-pager"], text=True)
+pathlib.Path(sys.argv[1]).write_text(json.dumps(result, indent=2))
+PY
+chown "$operator:$operator" "$report/network-before.json"
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
+apt_args=(-o DPkg::Lock::Timeout=180 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+phase "REFRESHING_APT"
+apt-get "${apt_args[@]}" update
+apt-get "${apt_args[@]}" -s upgrade --with-new-pkgs > "$backup/apt-plan.txt"
+! grep -q '^Remv ' "$backup/apt-plan.txt"
+cp "$backup/apt-plan.txt" "$report/apt-plan.txt"
+chown "$operator:$operator" "$report/apt-plan.txt"
+phase "DOWNLOADING_PACKAGES"
+apt-get "${apt_args[@]}" -y --download-only --no-remove upgrade --with-new-pkgs
+phase "STOPPING_APPLICATIONS_FOR_BACKUP"
+stopped=1
+userctl stop "${services[@]}"
+# Stop clients first; keep PostgreSQL and Redis available for a logical dump.
+mapfile -t clients < <(docker ps --format '{{.ID}} {{.Names}}' | awk '$2 != "infra-postgres-1" && $2 != "infra-redis-1" {print $1}')
+if (( ${#clients[@]} )); then docker stop -t 60 "${clients[@]}"; fi
+phase "BACKING_UP_DATABASES_AND_FILES"
+docker exec infra-postgres-1 pg_dumpall -U postgres | gzip > "$backup/postgres-all.sql.gz"
+gzip -t "$backup/postgres-all.sql.gz"
+test -s "$backup/postgres-all.sql.gz"
+docker stop -t 60 infra-postgres-1 infra-redis-1
+# All volume writers are stopped. Preserve dirty repos, SQLite DBs, Redis,
+# PostgreSQL data, application configs, and host config in a root-only archive.
+tar --acls --xattrs --numeric-owner -czf "$backup/state.tar.gz" \
+    --exclude='*/.venv' --exclude='*/__pycache__' --exclude='*/.cache' \
+    --exclude='home/vasg/projects/infra/backups' \
+    -C / etc opt home/vasg/projects home/vasg/hermes home/vasg/.config var/lib/docker/volumes
+tar -tzf "$backup/state.tar.gz" > "$backup/archive-contents.txt"
+sha256sum "$backup/postgres-all.sql.gz" "$backup/state.tar.gz" > "$backup/SHA256SUMS"
+phase "INSTALLING_PACKAGES"
+apt-get "${apt_args[@]}" -y --no-remove upgrade --with-new-pkgs
+[[ -z $(dpkg --audit) ]]
+/usr/sbin/sshd -t
+netplan generate
+dpkg-query -W > "$backup/packages-after.tsv"
+phase "RESTARTING_APPLICATIONS"
+docker start "${containers[@]}"
+for attempt in {1..30}; do
+    if docker exec infra-postgres-1 pg_isready -U postgres; then break; fi
+    sleep 2
+done
+docker exec infra-postgres-1 pg_isready -U postgres
+userctl start "${services[@]}"
+for service in "${services[@]}"; do userctl is-active --quiet "$service"; done
+stopped=0
+printf '%s\n' "${containers[@]}" > "$report/container-ids-before.txt"
+printf '%s\n' "${services[@]}" > "$report/user-services-before.txt"
+chown "$operator:$operator" "$report/container-ids-before.txt" "$report/user-services-before.txt"
+phase "UPGRADE_COMPLETE_REBOOT_SCHEDULED backup=$backup"
+# Keep the current boot's old kernel installed; do not autoremove or change release.
+shutdown -r +1 "Contabo system maintenance: apply upgraded kernel and libraries"
