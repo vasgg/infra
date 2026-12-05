@@ -2,9 +2,6 @@
 
 Shared Postgres + Redis for all projects on the server.
 
-Operational records: [OS maintenance](docs/operations/contabo-os-maintenance.md)
-and [server repository cleanup](docs/operations/repository-cleanup-20261205.md).
-
 ## Setup
 
 ```bash
@@ -124,7 +121,7 @@ The backup images derive from the exact previously deployed digest. Six jobs use
 failure status and per-cycle error reset, and retention only after a confirmed
 archive. `REDIS_BACKUP_TIMEOUT_SECONDS` defaults to 300 seconds. Build checks pin
 the relevant upstream source. The upstream image is EOL; replacing the engine
-is deferred by the user as of November 4, 2026. See the [Redis fix report](docs/reports/2026-11-01-redis-fix.md).
+is deferred; see the [backup operating guide](docs/backups.md).
 
 Each project writes to `backups/PROJECT/`. The post hook checks the exact archive
 reported by the engine and records `.last-success` only after successful dump,
@@ -133,16 +130,13 @@ placement and ZSTD validation. Telegram failures are logged and recorded in
 remain local and trigger an explicit local-only notification. Archives are not
 encrypted by this setup; Telegram does not replace independent encrypted storage.
 
-Legacy archives in the root `backups/` were removed on Contabo after verifying
-the replacement backups and isolated restores. New retention applies inside
-project directories; recovery snapshots and rollback files are retained. Restore backups in an isolated
-instance first: use `psql -v ON_ERROR_STOP=1` for PostgreSQL SQL dumps, Redis's
-`redis-check-rdb` for RDB integrity followed by an isolated Redis load, and
-`PRAGMA integrity_check` plus schema/row counts for SQLite. Per-database dumps
-do not include PostgreSQL global roles; retain the verified globals snapshot
-from step 1. As of November 4, 2026, the user accepts manual role reconstruction
-and does not plan recurring globals backups. Independent encrypted off-VPS
-storage is deferred as well.
+Retention applies inside project directories; preserve recovery snapshots and
+rollback files separately. Restore backups in an isolated instance first: use
+`psql -v ON_ERROR_STOP=1` for PostgreSQL SQL dumps, `redis-check-rdb` followed by
+an isolated Redis load, and `PRAGMA integrity_check` plus schema/row counts for
+SQLite. Per-database dumps do not include PostgreSQL global roles. Roles must be
+reconstructed manually or restored from a separately retained globals snapshot;
+recurring globals backups and independent encrypted off-VPS storage are not configured.
 
 For migration, validate and test the new jobs, stop `infra-db-backup-1`, then
 start `./scripts/backups up`. Do not run both schedules concurrently. To roll
@@ -169,3 +163,5 @@ cat ~/backup.sql | docker exec -i infra-postgres-1 psql -U postgres -d new_db
 
 - [Backups: scripts, settings and adding projects (Russian)](docs/backups.md)
 - [VictoriaLogs and native Vector (Russian)](docs/logs.md)
+- [Contabo OS maintenance](docs/operations/contabo-os-maintenance.md)
+- [Zima OS maintenance](docs/operations/zima-os-maintenance.md)
