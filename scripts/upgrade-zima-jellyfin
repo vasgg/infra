@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Coordinated Jellyfin 10.11 -> 12 update with a stopped full backup.
+
+Run as root on foundation. Progress contains no credentials; detailed command
+output and rollback packages remain in a private /var/backups directory.
+"""
+import datetime
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+TARGET = '12.4+ubu2404'
+FFMPEG = '8.1.3-2-noble'
+PACKAGES = ['jellyfin', 'jellyfin-server', 'jellyfin-web', 'jellyfin-ffmpeg7']
+BACKUP = None
+LOG = None
+stopped = False
+install_started = False
+
+
+def run(args, *, capture=False, cwd=None):
+    result = subprocess.run(args, cwd=cwd, check=True, text=True,
+                            stdout=subprocess.PIPE if capture else LOG,
+                            stderr=LOG)
+    return result.stdout if capture else None
+
+
+def progress(message):
+    print(message, flush=True)
+
+
+def api(path, token, method='GET'):
+    request = urllib.request.Request('http://127.0.0.1:8096' + path,
+                                     headers={'X-Emby-Token': token}, method=method)
+    with urllib.request.urlopen(request, timeout=30) as response:
+        data = response.read()
+        return json.loads(data) if data else None
+
+
+def main():
+    global BACKUP, LOG, stopped, install_started
+    assert os.geteuid() == 0, 'Run with sudo'
+    assert os.uname().nodename == 'foundation', 'Wrong host'
+    os.umask(0o077)
+    BACKUP = Path(tempfile.mkdtemp(prefix='zima-jellyfin-', dir='/var/backups'))
+    LOG = (BACKUP / 'upgrade.log').open('w')
+    progress('Backup directory: ' + str(BACKUP))
+    run(['systemctl', 'is-active', '--quiet', 'jellyfin'])
+    run(['mountpoint', '-q', '/mnt/foundation'])
+    run(['mountpoint', '-q', '/var/lib/jellyfin/metadata'])
+    assert Path('/dev/dri/renderD128').exists(), 'GPU device missing'
+    assert shutil.disk_usage(BACKUP).free > 12 * 1024**3, 'Need 12 GiB free'
+    versions = {p: run(['dpkg-query', '-W', '-f=${Version}', p], capture=True) for p in PACKAGES}
+    assert all(versions[p] == '10.11.6+ubu2404' for p in PACKAGES[:3]), 'Unexpected source version'
+    assert not run(['apt-mark', 'showhold'], capture=True).strip(), 'Review held packages first'
+    assert not run(['dpkg', '--audit'], capture=True).strip(), 'dpkg needs repair'
+    assert not list(Path('/var/lib/jellyfin/plugins').rglob('*.dll')), 'Review plugins first'
+    (BACKUP / 'versions.json').write_text(json.dumps(versions, indent=2))
+    targets = [p + '=' + TARGET for p in PACKAGES[:3]] + ['jellyfin-ffmpeg8=' + FFMPEG]
+    plan = run(['apt-get', '-s', 'install', *targets], capture=True)
+    (BACKUP / 'apt-plan.txt').write_text(plan)
+    for line in plan.splitlines():
+        if line.startswith('Remv '):
+            assert line.split()[1] == 'jellyfin-ffmpeg7', 'Unexpected package removal'
+        if line.startswith('Inst '):
+            assert line.split()[1] in PACKAGES[:3] + ['jellyfin-ffmpeg8'], 'Unexpected dependency change'
+    rollback = BACKUP / 'packages'
+    rollback.mkdir()
+    for package, version in versions.items():
+        run(['apt-get', 'download', package + '=' + version], cwd=rollback)
+    run(['apt-get', '-y', '--download-only', 'install', *targets])
+    # Use an existing administrator session without writing its token to disk.
+    with sqlite3.connect('file:/var/lib/jellyfin/data/jellyfin.db?mode=ro', uri=True) as db:
+        tokens = [row[0] for row in db.execute('SELECT AccessToken FROM Devices ORDER BY DateLastActivity DESC')]
+    token = None
+    for candidate in tokens:
+        try:
+            if api('/Users/Me', candidate).get('Policy', {}).get('IsAdministrator'):
+                token = candidate
+                break
+        except Exception:
+            pass
+    assert token, 'No usable administrator session for library verification'
+    assert not any(t.get('State') == 'Running' for t in api('/ScheduledTasks', token)), 'Wait for scheduled tasks to finish'
+    progress('Packages downloaded; stopping Jellyfin for full backup')
+    run(['systemctl', 'stop', 'jellyfin'])
+    stopped = True
+    with sqlite3.connect('file:/var/lib/jellyfin/data/jellyfin.db?mode=ro', uri=True) as db:
+        assert db.execute('PRAGMA quick_check').fetchone()[0] == 'ok', 'Database check failed'
+        assert db.execute('SELECT count(*) FROM (SELECT lower(Username) FROM Users GROUP BY lower(Username) HAVING count(*) > 1)').fetchone()[0] == 0, 'Username case collision'
+    paths = ['etc/jellyfin', 'var/lib/jellyfin']
+    paths += [p for p in ['etc/default/jellyfin', 'etc/systemd/system/jellyfin.service.d'] if Path('/' + p).exists()]
+    # Deliberately cross the metadata bind mount, but do not follow media symlinks.
+    run(['tar', '--acls', '--xattrs', '--numeric-owner', '-cpf', str(BACKUP / 'state.tar'), '-C', '/', *paths])
+    run(['tar', '-tf', str(BACKUP / 'state.tar')])
+    with (BACKUP / 'state.sha256').open('w') as checksum:
+        subprocess.run(['sha256sum', 'state.tar'], cwd=BACKUP, stdout=checksum, check=True)
+    os.sync()
+    progress('Full backup verified; installing Jellyfin and FFmpeg together')
+    install_started = True
+    os.environ['DEBIAN_FRONTEND'] = 'noninteractive'
+    run(['apt-get', '-y', '-o', 'Dpkg::Options::=--force-confold', 'install', *targets])
+    run(['systemctl', 'start', 'jellyfin'])
+    stopped = False
+    # A timeout reports failure without killing an in-progress database migration.
+    for attempt in range(240):
+        try:
+            info = api('/System/Info/Public', token)
+            if info.get('Version') == '12.4.0':
+                api('/Users/Me', token)
+                break
+        except Exception:
+            pass
+        time.sleep(5)
+    else:
+        raise RuntimeError('Startup still incomplete; inspect migration log, do not interrupt it')
+    assert all(run(['dpkg-query', '-W', '-f=${Version}', p], capture=True) == TARGET for p in PACKAGES[:3])
+    progress('Jellyfin 12.4 is responding; requesting required full library scan')
+    scan_requested = datetime.datetime.now(datetime.timezone.utc)
+    api('/Library/Refresh', token, method='POST')
+    time.sleep(10)
+    for attempt in range(720):
+        scans = [t for t in api('/ScheduledTasks', token) if t.get('Key') == 'RefreshLibrary']
+        assert len(scans) == 1, 'Could not identify library scan task'
+        if scans[0]['State'] == 'Idle':
+            result = scans[0].get('LastExecutionResult', {})
+            started = datetime.datetime.fromisoformat(result.get('StartTimeUtc', '1970-01-01T00:00:00Z').replace('Z', '+00:00'))
+            if started >= scan_requested:
+                assert result.get('Status') == 'Completed', 'Library scan did not complete successfully'
+                break
+        time.sleep(5)
+    else:
+        raise RuntimeError('Library scan still running; leave Jellyfin running and inspect progress')
+    run(['systemctl', 'is-active', '--quiet', 'jellyfin', 'docker', 'smbd', 'nmbd'])
+    assert not run(['dpkg', '--audit'], capture=True).strip()
+    progress('UPGRADE COMPLETE: library scan completed; playback/QSV verification remains')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as error:
+        # Never expose HTTP objects, database values or child command output.
+        progress('UPGRADE STOPPED (' + type(error).__name__ + '); inspect private log and package state')
+        if LOG:
+            LOG.write('\nFailure: ' + str(error) + '\n')
+            LOG.flush()
+        if stopped and not install_started:
+            subprocess.run(['systemctl', 'start', 'jellyfin'], stdout=LOG, stderr=LOG)
+        sys.exit(1)

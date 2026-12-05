@@ -35,3 +35,26 @@ not schedule a reboot. The complete log remains in the root-only backup folder.
 
 After reboot, verify RAID/mounts, GPU device nodes, Jellyfin health and actual
 QSV encoding, qBittorrent, Samba, container startup and bot polling.
+
+## Coordinated Jellyfin update
+
+Run `scripts/upgrade-zima-jellyfin` as root on foundation. The script pins the
+reviewed versions, rejects unexpected package removals or installed plugins,
+and downloads both new packages and the exact old packages before interruption.
+It stops Jellyfin and archives `/etc/jellyfin` and all of `/var/lib/jellyfin`,
+including the metadata bind mount. Media symlinks are not followed. The private
+`/var/backups/zima-jellyfin-*` directory contains the archive, checksum, package
+versions and command log. Keep this directory until playback has been verified.
+
+An existing administrator session is required to check startup and trigger the
+mandatory full library scan. Tokens are never printed or saved separately.
+A migration/scan timeout leaves the server running for investigation. Before
+package installation, a failure restarts the unchanged server. After installation
+begins, inspect package and migration state before any restart or rollback.
+
+Rollback across the database migration requires restoring the saved configuration
+and complete data, as well as reinstalling the old packages. Stop Jellyfin first,
+preserve the failed state separately, and keep the metadata bind mount intact.
+Do not simply downgrade packages against an already migrated database. After any
+update or recovery, verify library contents, account access and actual playback
+with QSV, including the Shield MPEG-4 episode used for compatibility checks.
