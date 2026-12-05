@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Update the existing CasaOS Home Assistant service, retaining private recovery data."""
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+
+VERSION = '2026.12.0'
+CONFIG = Path('/media/500/AppData/homeassistant/config')
+COMPOSE = Path('/var/lib/casaos/apps/homeassistant/docker-compose.yml')
+BACKUP = None
+LOG = None
+stopped = False
+changed = False
+
+
+def run(args, *, capture=False, timeout=None):
+    result = subprocess.run(args, check=True, text=True, timeout=timeout,
+                            stdout=subprocess.PIPE if capture else LOG, stderr=LOG)
+    return result.stdout if capture else None
+
+
+def progress(text):
+    print(text, flush=True)
+
+
+def compose_config(path):
+    return json.loads(run(['docker', 'compose', '-f', str(path), 'config', '--format', 'json'], capture=True))
+
+
+def main():
+    global BACKUP, LOG, stopped, changed
+    assert os.geteuid() == 0, 'Run with sudo'
+    assert CONFIG.is_dir() and COMPOSE.is_file(), 'Expected Blade installation missing'
+    os.umask(0o077)
+    destination = Path('/DATA/Backup')
+    assert destination.is_dir() and not destination.is_symlink(), 'Unexpected backup destination'
+    BACKUP = Path(tempfile.mkdtemp(prefix='homeassistant-upgrade-', dir=destination))
+    LOG = (BACKUP / 'upgrade.log').open('w')
+    progress('Private backup: ' + str(BACKUP))
+    assert shutil.disk_usage(destination).free > 4 * 1024**3, 'Need 4 GiB free on DATA'
+    before = json.loads(run(['docker', 'inspect', 'homeassistant'], capture=True))[0]
+    assert before['State']['Running'], 'Existing Home Assistant is stopped'
+    assert before['Config'].get('User', '') in ['', 'root', '0', '0:0', 'root:root'], 'Review non-root container permissions'
+    assert (CONFIG / '.HA_VERSION').read_text().strip() == '2026.5.4', 'Unexpected installed version'
+    assert not (CONFIG / 'custom_components').exists(), 'Review custom integrations first'
+    provider = CONFIG / '.storage/auth_provider.homeassistant'
+    if provider.exists():
+        users = json.loads(provider.read_text())['data'].get('users', [])
+        names = [user['username'] for user in users]
+        assert all(name == name.strip().lower() for name in names), 'Normalize usernames before updating'
+        assert len(set(names)) == len(names), 'Duplicate usernames'
+    assert any(m['Destination'] == '/config' and Path(m['Source']).resolve() == CONFIG.resolve() for m in before['Mounts']), 'Config mount differs'
+    labels = before['Config'].get('Labels', {})
+    project = labels.get('com.docker.compose.project')
+    service = labels.get('com.docker.compose.service')
+    assert project and service, 'Existing Compose project labels required'
+    old_image = before['Config']['Image']
+    assert old_image in ['homeassistant/home-assistant:2026.5.4', 'ghcr.io/home-assistant/home-assistant:2026.5.4'], 'Unexpected image'
+    image = old_image.rsplit(':', 1)[0] + ':' + VERSION
+    original = COMPOSE.read_text()
+    model = compose_config(COMPOSE)
+    assert set(model['services']) == {service}, 'Review additional services'
+    assert model['services'][service]['image'] == old_image, 'Compose differs from running image'
+    # Change only the unique image scalar; retain CasaOS metadata and comments.
+    pattern = r'(?m)^(\s*image:\s*)([\'\"]?)' + re.escape(old_image) + r'\2(\s*(?:#.*)?)$'
+    replacement, count = re.subn(pattern, lambda m: m[1] + m[2] + image + m[2] + m[3], original)
+    assert count == 1, 'Cannot identify a unique literal image declaration'
+    candidate = COMPOSE.with_name('docker-compose.maintenance.yml')
+    assert not candidate.exists(), 'Previous candidate file needs review'
+    try:
+        candidate.write_text(replacement)
+        proposed = compose_config(candidate)
+        proposed['services'][service]['image'] = old_image
+        assert proposed == model, 'Unexpected Compose configuration change'
+    finally:
+        candidate.unlink(missing_ok=True)
+    (BACKUP / 'container-before.json').write_text(json.dumps(before, indent=2))
+    shutil.copy2(COMPOSE, BACKUP / 'docker-compose.yml')
+    # Retain a local tag even if a floating upstream image is later repointed.
+    rollback_tag = 'local/homeassistant-rollback:' + BACKUP.name.removeprefix('homeassistant-upgrade-')
+    run(['docker', 'tag', before['Image'], rollback_tag])
+    (BACKUP / 'rollback-image.txt').write_text(rollback_tag + '\n')
+    progress('Downloading Home Assistant ' + VERSION + '; current service remains running')
+    run(['docker', 'pull', image])
+    progress('Stopping Home Assistant for a consistent configuration/database backup')
+    run(['docker', 'stop', '--time', '120', 'homeassistant'])
+    stopped = True
+    archive = BACKUP / 'config.tar.gz'
+    with tarfile.open(archive, 'w:gz', dereference=False) as tar:
+        tar.add(CONFIG, arcname='config')
+    with tarfile.open(archive, 'r:gz') as tar:
+        for member in tar:
+            if member.isfile():
+                stream = tar.extractfile(member)
+                while stream.read(1024 * 1024):
+                    pass
+    (BACKUP / 'config.sha256').write_text(hashlib.file_digest(archive.open('rb'), 'sha256').hexdigest() + '  config.tar.gz\n')
+    os.sync()
+    check_config = BACKUP / 'check-config'
+    shutil.copytree(CONFIG, check_config, symlinks=True)
+    database = check_config / 'home-assistant_v2.db'
+    if database.exists():
+        with sqlite3.connect(database) as connection:
+            assert connection.execute('PRAGMA quick_check').fetchone()[0] == 'ok', 'Database backup check failed'
+    progress('Validating a private config copy with the new image and no network access')
+    cidfile = BACKUP / 'check-container.id'
+    try:
+        run(['docker', 'run', '--rm', '--cidfile', str(cidfile), '--network', 'none',
+             '--mount', 'type=bind,src=' + str(check_config) + ',dst=/config', '--entrypoint', 'python',
+             image, '-m', 'homeassistant', '--script', 'check_config', '--config', '/config'], timeout=300)
+    finally:
+        if cidfile.exists():
+            cid = cidfile.read_text().strip()
+            if re.fullmatch('[0-9a-f]{64}', cid):
+                subprocess.run(['docker', 'rm', '-f', cid], stdout=LOG, stderr=LOG)
+    assert COMPOSE.read_text() == original, 'Compose changed during preparation'
+    # The existing container runs as root. Preserve ownership and close shared access.
+    CONFIG.chmod(0o750)
+    (CONFIG / '.storage').chmod(0o700)
+    (CONFIG / 'secrets.yaml').chmod(0o600)
+    temporary = COMPOSE.with_name('docker-compose.maintenance.yml')
+    temporary.write_text(replacement)
+    shutil.copystat(COMPOSE, temporary)
+    os.chown(temporary, COMPOSE.stat().st_uid, COMPOSE.stat().st_gid)
+    os.replace(temporary, COMPOSE)
+    changed = True
+    started = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    progress('Starting the updated service with the existing Compose configuration')
+    run(['docker', 'compose', '-p', project, '-f', str(COMPOSE), 'up', '-d', '--no-deps', '--pull', 'never', service])
+    stopped = False
+    for attempt in range(180):
+        current = json.loads(run(['docker', 'inspect', 'homeassistant'], capture=True))[0]
+        if current['State']['Running'] and (CONFIG / '.HA_VERSION').read_text().strip() == VERSION:
+            try:
+                with urllib.request.urlopen('http://127.0.0.1:8123/', timeout=10) as response:
+                    if response.status == 200:
+                        break
+            except Exception:
+                pass
+        time.sleep(5)
+    else:
+        raise RuntimeError('Startup not confirmed; inspect private logs before rollback')
+    time.sleep(30)
+    current = json.loads(run(['docker', 'inspect', 'homeassistant'], capture=True))[0]
+    assert current['State']['Running'] and current['RestartCount'] == 0, 'Container is unstable'
+    assert current['Config']['Image'] == image
+    assert sorted((m['Source'], m['Destination'], m['RW']) for m in current['Mounts']) == sorted((m['Source'], m['Destination'], m['RW']) for m in before['Mounts']), 'Runtime mounts changed'
+    assert current['HostConfig']['NetworkMode'] == before['HostConfig']['NetworkMode'], 'Network changed'
+    with (BACKUP / 'container-after.log').open('w') as log:
+        subprocess.run(['docker', 'logs', '--since', started, 'homeassistant'], stdout=log, stderr=log, check=True)
+    entries = json.loads((CONFIG / '.storage/core.config_entries').read_text())
+    domains = sorted({entry['domain'] for entry in entries['data']['entries']})
+    progress('UPGRADE COMPLETE: version ' + VERSION + ', HTTP 200, zero restarts; integration domains: ' + ', '.join(domains))
+    progress('Backup and private logs retained; authenticated integration checks remain')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as error:
+        progress('UPGRADE STOPPED (' + type(error).__name__ + '); inspect private log')
+        if LOG:
+            LOG.write('\nFailure: ' + str(error) + '\n')
+            LOG.flush()
+        if stopped and not changed:
+            subprocess.run(['docker', 'start', 'homeassistant'], stdout=LOG, stderr=LOG)
+        sys.exit(1)

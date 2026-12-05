@@ -165,3 +165,5 @@ cat ~/backup.sql | docker exec -i infra-postgres-1 psql -U postgres -d new_db
 - [VictoriaLogs and native Vector (Russian)](docs/logs.md)
 - [Contabo OS maintenance](docs/operations/contabo-os-maintenance.md)
 - [Zima OS maintenance](docs/operations/zima-os-maintenance.md)
+
+- [Home Assistant on Blade](docs/operations/blade-homeassistant.md)
