@@ -142,8 +142,8 @@ For migration, validate and test the new jobs, stop `infra-db-backup-1`, then
 start `./scripts/backups up`. Do not run both schedules concurrently. To roll
 back, stop the new jobs, restore the saved pre-split Compose and env files,
 and start only `db-backup` with `--no-deps --pull never`. Never use a general
-`docker compose up` for this cutover: the pending PostgreSQL mount correction
-would recreate that container.
+`docker compose up` for this cutover: unrelated image or configuration changes
+could recreate database containers. Use the separate backup project instead.
 
 ## Migrate existing bot database
 
