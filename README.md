@@ -98,11 +98,11 @@ Do not print the expanded Compose configuration: it contains credentials.
 ```
 
 `run` requires the service to be running. It verifies a fresh success receipt
-instead of trusting the legacy engine's exit code alone. It sends the usual
+instead of trusting the engine's exit code alone. It sends the usual
 Telegram notification if configured. Schedules use Asia/Tbilisi time; each
 project's `DB01_BACKUP_BEGIN` overrides the common daily interval. Retention is
-14 days (`DEFAULT_CLEANUP_TIME=20160`, in minutes); override `DB01_CLEANUP_TIME`
-per project if required. Keep one database per service. Redis uses one full
+14 days (`INFRA_RETENTION_MINUTES=20160`); override it in a project env file
+if required. Engine cleanup is disabled; verified publication performs retention. Keep one database per service. Redis uses one full
 instance snapshot, covering all logical database numbers. Its job name is
 `redis-backup`: use `./scripts/backups run redis-backup` or `logs redis-backup`.
 Its env file and archive directory remain `projects/redis.env` and `backups/redis`.
@@ -116,12 +116,11 @@ For SQLite, also add a read-only source directory mount with
 Run `validate` and `up PROJECT`, then `run PROJECT` and verify a restore.
 Existing backup services and databases do not need restarting.
 
-The backup images derive from the exact previously deployed digest. Six jobs use
-`retention-1`; Redis uses `redis-2` with verified RDB transfer/compression, correct
-failure status and per-cycle error reset, and retention only after a confirmed
-archive. `REDIS_BACKUP_TIMEOUT_SECONDS` defaults to 300 seconds. Build checks pin
-the relevant upstream source. The upstream image is EOL; replacing the engine
-is deferred; see the [backup operating guide](docs/backups.md).
+Six jobs use `infra-db-backup:nfrastack-5.1.1`, based on a pinned upstream digest.
+Redis uses `infra-db-backup:redis-rdb-7.2.17`, based on the official matching Redis
+client, preserving a full-instance RDB and absolute expiration times. Both paths
+verify compression and publish MD5 companions and receipts before retention.
+See the [backup and recovery guide](docs/backups.md).
 
 Each project writes to `backups/PROJECT/`. The post hook checks the exact archive
 reported by the engine and records `.last-success` only after successful dump,
@@ -138,12 +137,10 @@ SQLite. Per-database dumps do not include PostgreSQL global roles. Roles must be
 reconstructed manually or restored from a separately retained globals snapshot;
 recurring globals backups and independent encrypted off-VPS storage are not configured.
 
-For migration, validate and test the new jobs, stop `infra-db-backup-1`, then
-start `./scripts/backups up`. Do not run both schedules concurrently. To roll
-back, stop the new jobs, restore the saved pre-split Compose and env files,
-and start only `db-backup` with `--no-deps --pull never`. Never use a general
-`docker compose up` for this cutover: unrelated image or configuration changes
-could recreate database containers. Use the separate backup project instead.
+For engine changes, first test backups and restores in private directories. Save
+the old manifests, scripts, env files and image IDs before switching the backup
+project. Never run old and new schedules concurrently. Rollback restores those
+saved files and retained images; do not modify production database containers.
 
 ## Migrate existing bot database
 

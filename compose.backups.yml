@@ -1,7 +1,7 @@
 name: infra-backups
 
 x-backup: &backup
-  image: infra-db-backup:retention-1
+  image: infra-db-backup:nfrastack-5.1.1
   build: ./backups-image
   restart: unless-stopped
   mem_limit: 128M
@@ -59,7 +59,7 @@ services:
   # Service names become DNS aliases on the shared network: reserve redis for the DB.
   redis-backup:
     <<: *backup
-    image: infra-db-backup:redis-2
+    image: infra-db-backup:redis-rdb-7.2.17
     build:
       context: ./backups-image
       dockerfile: Dockerfile.redis

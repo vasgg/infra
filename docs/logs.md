@@ -216,7 +216,7 @@ Persistent volume переживает пересоздание контейне
 umask 077
 ./scripts/logs stop
 docker run --rm --network none --entrypoint tar \
-  -v infra-logs_logs_data:/storage:ro infra-db-backup:retention-1 \
+  -v infra-logs_logs_data:/storage:ro infra-db-backup:nfrastack-5.1.1 \
   -czf - -C /storage . > "$HOME/victorialogs-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
 ./scripts/logs up
 ```

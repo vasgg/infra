@@ -1,5 +1,5 @@
 #!/bin/sh
-# Notification script called by tiredofit/db-backup on backup FAILURE.
+# Failure notification used by the verified backup lifecycle.
 # Args: $1=timestamp $2=logfile $3=error_code $4=subject $5=body
 
 TIMESTAMP="$1"

@@ -72,11 +72,17 @@ class HealthTests(unittest.TestCase):
             if args[:2] == ['docker', 'inspect']: return 'true'
             if args[0] == 'systemctl': return 'ActiveState=active\nMemoryCurrent=100\nCPUUsageNSec=200'
             if 'head -c' in ' '.join(args): return stamp + ' archive.zst'
-            return '123\n74\n0'
+            return '123\n74\n0\n0'
         command.side_effect = cmd
         get.side_effect = lambda url: 'vector_buffer_size_bytes{buffer_id="victorialogs"} 0' if ':9598' in url else ('OK' if url.endswith('/health') else 'vl_storage_is_read_only 0\nvl_http_errors_total{path="/insert/jsonline"} 3')
         result = health.collect(CONFIG, {}, now)
         self.assertTrue(result['checks']['backup.new-project.archive']['ok'])
+        self.assertTrue(result['checks']['backup.new-project.pipeline']['ok'])
+        command.side_effect = lambda args: '123\n74\n0\n1' if cmd(args) == '123\n74\n0\n0' else cmd(args)
+        failed = health.collect(CONFIG, {}, now)
+        self.assertFalse(failed['checks']['backup.new-project.pipeline']['ok'])
+        self.assertTrue(failed['checks']['backup.new-project.pipeline']['immediate'])
+        command.side_effect = cmd
         result = health.collect(CONFIG, {'counters': {'victorialogs': {'vl_http_errors_total{path="/insert/jsonline"}': 1}}}, now)
         self.assertFalse(result['checks']['victorialogs.errors']['ok'])
         self.assertEqual(result['measurements']['victorialogs']['errors_delta'], 2)

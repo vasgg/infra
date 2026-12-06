@@ -1,5 +1,3 @@
-FROM tiredofit/db-backup@sha256:761d8613c2c5921ea71f91408eadfe2ad43294c0731abc5b5e0cfc241696e08a
-
-# Match cleanup to Redis archive names. Fail if the pinned source changes.
-RUN test "$(grep -Fc 'backup_job_filename_base=redis_${backup_job_db_host,,}' /assets/functions/10-db-backup)" -eq 1 \
-    && sed -i 's/backup_job_filename_base=redis_${backup_job_db_host,,}/backup_job_filename_base=redis_all_${backup_job_db_host,,}/' /assets/functions/10-db-backup
+FROM nfrastack/db-backup:5.1.1@sha256:b2a5bfe737936a6283858d80f860229a134574d9b127defb6949d53afb4ad5aa
+# Existing verification and Telegram hooks use these small runtime utilities.
+RUN apk add --no-cache python3 jq zstd util-linux

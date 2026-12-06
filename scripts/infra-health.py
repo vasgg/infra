@@ -113,13 +113,15 @@ def collect(config, previous, now):
             details = command(['docker', 'exec', container, 'sh', '-c',
                                'stat -c %s "/backup/$1" 2>/dev/null || echo 0; '
                                'stat -c %s "/backup/$1.md5" 2>/dev/null || echo 0; '
-                               'if [ -e /backup/.telegram-failed ]; then echo 1; else echo 0; fi',
+                               'if [ -e /backup/.telegram-failed ]; then echo 1; else echo 0; fi; '
+                               'if [ -e /backup/.backup-failed ]; then echo 1; else echo 0; fi',
                                '_', filename]).splitlines()
-            size, checksum_size, delivery = map(int, details)
+            size, checksum_size, delivery, pipeline_failure = map(int, details)
             max_age = config['backup_age_overrides_hours'].get(service, config['backup_max_age_hours']) * 3600
             fresh, delivered, age = backup_health(receipt, size, checksum_size, delivery, now, max_age)
             add(prefix + '.archive', fresh, service + ': fresh receipt, archive and checksum required')
             add(prefix + '.telegram', delivered, service + ': backup Telegram delivery')
+            add(prefix + '.pipeline', not pipeline_failure, service + ': last backup verification succeeded', immediate=True)
             measurements[prefix] = {'age_seconds': age, 'archive_bytes': size}
         except Exception:
             add(prefix + '.archive', False, service + ': backup receipt/archive cannot be verified')
