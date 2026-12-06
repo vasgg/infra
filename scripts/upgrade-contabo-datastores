@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Update the reviewed PostgreSQL/Redis patch versions with recovery checks."""
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tarfile
+import tempfile
+import time
+import uuid
+
+ROOT = Path(__file__).resolve().parent.parent
+PG = 'postgres:18.7-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71'
+REDIS = 'redis:7.2.17-alpine@sha256:2f66de68111e64c3927859f158f8e666066dae2b97d9f82770a6f37a5aa1c335'
+LOG = None
+AUTH_ENV = None
+
+
+def run(args, capture=False, env=None):
+    result = subprocess.run(args, cwd=ROOT, check=True, text=True, env=env,
+                            stdout=subprocess.PIPE if capture else LOG, stderr=LOG)
+    return result.stdout if capture else None
+
+
+def inspect(name):
+    return json.loads(run(['docker', 'inspect', name], True))[0]
+
+
+def sql(database, query, container='infra-postgres-1', user='postgres'):
+    return run(['docker', 'exec', container, 'psql', '-X', '-v', 'ON_ERROR_STOP=1',
+                '-U', user, '-d', database, '-Atc', query], True).strip()
+
+
+def row_counts(databases, container='infra-postgres-1', user='postgres'):
+    result = {}
+    for database in databases:
+        tables = sql(database, "SELECT quote_ident(schemaname)||'.'||quote_ident(tablename) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog','information_schema') ORDER BY 1", container, user).splitlines()
+        if not tables:
+            result[database] = {}
+            continue
+        query = ' UNION ALL '.join("SELECT json_build_object('table','" + table.replace("'", "''") + "','rows',count(*)) FROM " + table for table in tables)
+        rows = [json.loads(line) for line in sql(database, query, container, user).splitlines()]
+        result[database] = {row['table']: row['rows'] for row in rows}
+    return result
+
+
+def redis_cli(*args, container='infra-redis-1', authenticate=True):
+    prefix = ['docker', 'exec']
+    if authenticate:
+        prefix += ['-e', 'REDISCLI_AUTH']
+    return run(prefix + [container, 'redis-cli', '--raw', *args], True,
+               env=AUTH_ENV if authenticate else None).strip()
+
+
+def keyspace(container='infra-redis-1', authenticate=True):
+    result = {}
+    for line in redis_cli('INFO', 'keyspace', container=container, authenticate=authenticate).splitlines():
+        if line.startswith('db'):
+            name, values = line.split(':', 1)
+            result[name] = dict(part.split('=', 1) for part in values.split(','))
+    return result
+
+
+def persistent_counts(values):
+    # Expiring keys may naturally disappear during maintenance; RDB keeps their
+    # absolute expiry times. Persistent keys must remain in every logical DB.
+    return {db: int(v['keys']) - int(v['expires']) for db, v in values.items()
+            if int(v['keys']) - int(v['expires'])}
+
+
+def archive(container, source, path):
+    with path.open('wb') as output:
+        subprocess.run(['docker', 'cp', container + ':' + source, '-'], stdout=output, stderr=LOG, check=True)
+    with tarfile.open(path) as tar:
+        assert tar.getmembers(), 'Empty recovery archive'
+    with path.open('rb') as source_file:
+        checksum = hashlib.file_digest(source_file, 'sha256').hexdigest()
+    path.with_suffix('.sha256').write_text(checksum + '  ' + path.name + '\n')
+
+
+def main():
+    global LOG, AUTH_ENV
+    assert os.uname().nodename == 'contabo', 'Wrong host'
+    assert os.geteuid() != 0, 'Run as the application owner, not root'
+    os.umask(0o077)
+    parent = Path.home() / ('container-maintenance-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d'))
+    parent.mkdir(exist_ok=True, mode=0o700)
+    backup = Path(tempfile.mkdtemp(prefix='datastores-', dir=parent))
+    LOG = (backup / 'upgrade.log').open('w')
+    print('Private recovery directory:', backup, flush=True)
+    before = {name: inspect('infra-' + name + '-1') for name in ['postgres', 'redis']}
+    model = json.loads(run(['docker', 'compose', 'config', '--format', 'json'], True))
+    assert model['services']['postgres']['image'] == PG and model['services']['redis']['image'] == REDIS
+    assert sql('postgres', 'SHOW server_version').startswith('18.3'), 'Unexpected PostgreSQL source version'
+    assert 'v=7.2.13 ' in run(['docker', 'exec', 'infra-redis-1', 'redis-server', '--version'], True)
+    active_volume = next(m['Name'] for m in before['postgres']['Mounts'] if m['Destination'] == '/var/lib/postgresql')
+    assert active_volume == model['volumes']['pg_data']['name'], 'Wrong PostgreSQL volume'
+    assert sql('postgres', 'SHOW data_directory') == '/var/lib/postgresql/18/docker'
+    assert sql('postgres', 'SELECT count(*) FROM pg_replication_slots') == '0'
+    for name in before:
+        assert before[name]['State']['Running']
+        env = dict(value.split('=', 1) for value in before[name]['Config']['Env'])
+        service = model['services'][name]
+        assert before[name]['Config']['Cmd'] == service['command'], 'Unexpected command change'
+        assert all(env.get(key) == str(value) for key, value in service.get('environment', {}).items()), 'Unexpected environment change'
+        tag = 'local/' + name + '-rollback:' + backup.name
+        run(['docker', 'tag', before[name]['Image'], tag])
+        model['services'][name]['image'] = tag
+    (backup / 'rollback-compose.json').write_text(json.dumps(model, indent=2))
+    (backup / 'containers-before.json').write_text(json.dumps(before))
+    redis_env = dict(value.split('=', 1) for value in before['redis']['Config']['Env'])
+    AUTH_ENV = dict(os.environ, REDISCLI_AUTH=redis_env['REDIS_PASSWORD'])
+    assert redis_cli('PING') == 'PONG'
+    for image in [PG, REDIS]:
+        run(['docker', 'image', 'inspect', image])
+    databases = sql('postgres', "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY datname").splitlines()
+    for database in databases:
+        assert sql(database, "SELECT string_agg(extname,',' ORDER BY extname) FROM pg_extension") == 'plpgsql', 'Review installed extensions'
+    lines = run(['systemctl', '--user', 'list-units', '--type=service', '--state=running', '--no-legend'], True).splitlines()
+    bots = [line.split()[0] for line in lines if line.split()[0].startswith('bot-') and line.split()[0] != 'bot-watch.service']
+    assert len(bots) == 12, 'Review the running application inventory'
+    timers = [unit for unit in ['bot-watch.timer', 'infra-health.timer']
+              if subprocess.run(['systemctl', '--user', 'is-active', '--quiet', unit]).returncode == 0]
+    (backup / 'services-before.json').write_text(json.dumps({'bots': bots, 'timers': timers}))
+    temporary = []
+    maintenance = False
+    switched = False
+    healthy = False
+    try:
+        if timers:
+            run(['systemctl', '--user', 'stop', *timers])
+        maintenance = True
+        run(['systemctl', '--user', 'stop', *bots])
+        print('Applications stopped; creating consistent database backups', flush=True)
+        baseline = row_counts(databases)
+        (backup / 'row-counts-before.json').write_text(json.dumps(baseline))
+        dump = backup / 'postgres.sql'
+        with dump.open('wb') as output:
+            subprocess.run(['docker', 'exec', 'infra-postgres-1', 'pg_dumpall', '-U', 'postgres'], stdout=output, stderr=LOG, check=True)
+        assert redis_cli('SAVE') == 'OK'
+        redis_before = keyspace()
+        (backup / 'redis-keyspace-before.json').write_text(json.dumps(redis_before))
+        run(['docker', 'stop', '--time', '60', 'infra-postgres-1', 'infra-redis-1'])
+        archive('infra-postgres-1', '/var/lib/postgresql/18', backup / 'postgres-data.tar')
+        archive('infra-redis-1', '/data', backup / 'redis-data.tar')
+        os.sync()
+        suffix = uuid.uuid4().hex[:10]
+        pg_check = 'maintenance-pg-' + suffix
+        bootstrap = 'restore_' + suffix
+        temporary.append(pg_check)
+        run(['docker', 'run', '-d', '--name', pg_check, '--network', 'none', '--memory', '768m',
+             '--tmpfs', '/var/lib/postgresql:rw,size=512m', '-e', 'POSTGRES_HOST_AUTH_METHOD=trust',
+             '-e', 'POSTGRES_USER=' + bootstrap, '-e', 'POSTGRES_DB=restore_control', PG])
+        for attempt in range(30):
+            try:
+                # The entrypoint's temporary initialization server has no TCP
+                # listener. Wait for the final server before restoring the dump.
+                run(['docker', 'exec', pg_check, 'pg_isready', '-h', '127.0.0.1', '-U', bootstrap, '-d', 'restore_control'])
+                if sql('restore_control', 'SELECT 1', pg_check, bootstrap) == '1':
+                    break
+            except subprocess.CalledProcessError:
+                pass
+            time.sleep(1)
+        else:
+            raise RuntimeError('Isolated PostgreSQL did not start')
+        with dump.open('rb') as source:
+            subprocess.run(['docker', 'exec', '-i', pg_check, 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-U', bootstrap, '-d', 'restore_control'], stdin=source, stdout=LOG, stderr=LOG, check=True)
+        assert row_counts(databases, pg_check, bootstrap) == baseline, 'PostgreSQL restore row counts differ'
+        redis_copy = backup / 'redis-check'
+        redis_copy.mkdir(mode=0o700)
+        with tarfile.open(backup / 'redis-data.tar') as tar:
+            member = next(m for m in tar if m.isfile() and Path(m.name).name == 'dump.rdb')
+            with tar.extractfile(member) as source:
+                (redis_copy / 'dump.rdb').write_bytes(source.read())
+        redis_check = 'maintenance-redis-' + suffix
+        temporary.append(redis_check)
+        run(['docker', 'run', '-d', '--name', redis_check, '--network', 'none', '--user', str(os.getuid()) + ':' + str(os.getgid()),
+             '--mount', 'type=bind,src=' + str(redis_copy) + ',dst=/data,readonly', REDIS,
+             'redis-server', '--dir', '/data', '--save', '', '--appendonly', 'no'])
+        for attempt in range(20):
+            try:
+                if redis_cli('PING', container=redis_check, authenticate=False) == 'PONG':
+                    break
+            except subprocess.CalledProcessError:
+                pass
+            time.sleep(1)
+        else:
+            raise RuntimeError('Isolated Redis did not start')
+        assert persistent_counts(keyspace(redis_check, False)) == persistent_counts(redis_before), 'Redis restore key counts differ'
+        print('Isolated PostgreSQL and Redis restore checks passed; switching images', flush=True)
+        switched = True
+        run(['docker', 'compose', 'up', '-d', '--no-deps', '--pull', 'never', 'postgres', 'redis'])
+        for attempt in range(60):
+            try:
+                if sql('postgres', 'SELECT 1') == '1' and redis_cli('PING') == 'PONG':
+                    break
+            except subprocess.CalledProcessError:
+                pass
+            time.sleep(2)
+        else:
+            raise RuntimeError('Production database readiness not confirmed')
+        assert sql('postgres', 'SHOW server_version').startswith('18.7')
+        assert 'v=7.2.17 ' in run(['docker', 'exec', 'infra-redis-1', 'redis-server', '--version'], True)
+        # 18.7 fixes multiple possible index-corruption bugs. Rebuild the small
+        # databases before resuming writers, including their local catalog indexes.
+        for database in databases:
+            sql(database, 'REINDEX DATABASE "' + database.replace('"', '""') + '"')
+            sql(database, 'ANALYZE')
+        assert row_counts(databases) == baseline, 'Production row counts changed'
+        assert persistent_counts(keyspace()) == persistent_counts(redis_before), 'Persistent Redis keys changed'
+        assert next(m['Name'] for m in inspect('infra-postgres-1')['Mounts'] if m['Destination'] == '/var/lib/postgresql') == active_volume
+        run(['docker', 'volume', 'inspect', 'infra_pg_data'])
+        for attempt in range(45):
+            if all(inspect('infra-' + name + '-1')['State'].get('Health', {}).get('Status') == 'healthy' for name in ['postgres', 'redis']):
+                break
+            time.sleep(2)
+        else:
+            raise RuntimeError('Container health checks not green')
+        healthy = True
+        print('PostgreSQL 18.7 and Redis 7.2.17 healthy; table rows and persistent keys preserved; indexes rebuilt', flush=True)
+    finally:
+        for name in temporary:
+            subprocess.run(['docker', 'rm', '-fv', name], stdout=LOG, stderr=LOG)
+        if maintenance:
+            if not switched:
+                subprocess.run(['docker', 'start', 'infra-postgres-1', 'infra-redis-1'], stdout=LOG, stderr=LOG)
+                for attempt in range(30):
+                    try:
+                        healthy = sql('postgres', 'SELECT 1') == '1' and redis_cli('PING') == 'PONG'
+                        if healthy:
+                            break
+                    except subprocess.CalledProcessError:
+                        pass
+                    time.sleep(2)
+            try:
+                if healthy:
+                    run(['systemctl', '--user', 'start', *bots])
+            finally:
+                if timers:
+                    run(['systemctl', '--user', 'start', *timers])
+    time.sleep(15)
+    run(['systemctl', '--user', 'is-active', '--quiet', *bots])
+    print('All 12 application services restarted successfully; monitoring timers restored', flush=True)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as error:
+        if LOG:
+            LOG.write('\nFailure: ' + str(error) + '\n')
+            LOG.flush()
+        print('Datastore maintenance stopped:', type(error).__name__, '; inspect the private log', flush=True)
+        raise SystemExit(1)
